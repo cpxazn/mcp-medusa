@@ -330,14 +330,14 @@ Environment variables:
 | `MEDUSA_API_KEY` | recommended | Medusa API key sent as `X-Api-Key` |
 | `MEDUSA_WEB_ROOT` | no | Web root if Medusa is hosted below a path |
 | `MEDUSA_TIMEOUT` | no | HTTP timeout in seconds, default `30` |
-| `MCP_TRANSPORT` | no | `stdio` or `sse`, default `stdio` |
-| `MCP_HOST` | no | SSE bind host, default `0.0.0.0` |
-| `MCP_PORT` | no | SSE bind port, default `8000` |
+| `MCP_TRANSPORT` | no | `stdio`, `sse`, `http`/`streamable-http`, or `dual`, default `stdio`. `dual` serves both SSE (`/sse`) and Streamable HTTP (`/mcp`) from one process |
+| `MCP_HOST` | no | HTTP bind host, default `0.0.0.0` |
+| `MCP_PORT` | no | HTTP bind port, default `8000` |
 | `MCP_DNS_REBINDING_PROTECTION` | no | Enable MCP SDK Host/Origin validation, default `false` |
 | `MCP_ALLOWED_HOSTS` | no | Comma-separated allowed `Host` headers when DNS rebinding protection is enabled, for example `daniel-nas.localdomain:3001,localhost:3001` |
 | `MCP_ALLOWED_ORIGINS` | no | Comma-separated allowed `Origin` headers when DNS rebinding protection is enabled |
 
-For container/SSE deployments, keep `MCP_HOST=0.0.0.0` or set it explicitly. DNS rebinding protection is disabled by default because mapped ports, reverse proxies, and LAN hostnames otherwise commonly cause `421 Misdirected Request` errors. If you enable it, include the externally visible host and port in `MCP_ALLOWED_HOSTS`.
+For container/HTTP deployments, keep `MCP_HOST=0.0.0.0` or set it explicitly. DNS rebinding protection is disabled by default because mapped ports, reverse proxies, and LAN hostnames otherwise commonly cause `421 Misdirected Request` errors. If you enable it, include the externally visible host and port in `MCP_ALLOWED_HOSTS`.
 
 ## Run locally
 
@@ -349,12 +349,20 @@ MEDUSA_URL=http://localhost:8081 MEDUSA_API_KEY=... mcp-medusa
 For SSE:
 
 ```bash
-MEDUSA_URL=http://localhost:8081 MEDUSA_API_KEY=... mcp-medusa --transport sse --port 8000
+MEDUSA_URL=http://localhost:8081 MEDUSA_API_KEY=*** mcp-medusa --transport sse --port 8000
 ```
+
+For dual transport (legacy SSE at `/sse` **and** Streamable HTTP at `/mcp`):
+
+```bash
+MEDUSA_URL=http://localhost:8081 MEDUSA_API_KEY=*** mcp-medusa --transport dual --port 8000
+```
+
+Streamable-HTTP-only clients connect to `http://<host>:8000/mcp`; SSE clients keep using `/sse` + `/messages/`.
 
 ## Docker
 
-The image defaults to SSE on port `8000`.
+The image defaults to dual transport on port `8000`: legacy SSE at `/sse` and Streamable HTTP at `/mcp`.
 
 ```bash
 docker build -t mcp-medusa .
@@ -378,9 +386,11 @@ docker run --rm -i \
 The repo uses a fully automated pipeline (no manual release steps):
 
 1. **Open a PR** against `main`. The `ci.yml` workflow runs `tests/test_boot.py`,
-   which actually starts the server (stdio + SSE) and asserts `FastMCP`
-   constructs, the expected tools register, and both transports bind. This is
-   the gate that catches boot/import crashes before they ship.
+   which actually starts the server (stdio + SSE + dual) and asserts `FastMCP`
+   constructs, the expected tools register, and every transport binds — in dual
+   mode a real MCP client completes `initialize` + `list_tools` over both
+   Streamable HTTP and SSE. This is the gate that catches boot/import crashes
+   before they ship.
 2. **Auto-merge.** Once the boot test passes, the `enable-auto-merge` job merges
    the PR (squash) using the `ACTIONS_PAT` repo secret (the default
    `GITHUB_TOKEN` cannot merge PRs in this repo).

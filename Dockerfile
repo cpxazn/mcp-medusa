@@ -13,4 +13,4 @@ RUN pip install --no-cache-dir .
 EXPOSE 8000
 
 ENTRYPOINT ["mcp-medusa"]
-CMD ["--transport", "sse"]
+CMD ["--transport", "dual"]
