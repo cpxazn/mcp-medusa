@@ -14,6 +14,7 @@ Run locally:
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
@@ -130,6 +131,127 @@ def test_server_boots_sse(port):
         assert _wait_for_sse(port, timeout=25.0), (
             "Server did not bind SSE endpoint within timeout"
         )
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def _wait_for_streamable(port: int, timeout: float = 20.0) -> bool:
+    """Poll the Streamable HTTP endpoint: a POST initialize must return 200."""
+    url = f"http://127.0.0.1:{port}/mcp"
+    body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "boot-test", "version": "0.0.1"},
+            },
+        }
+    ).encode()
+    deadline = time.time() + timeout
+    last_err = None
+    while time.time() < deadline:
+        try:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                },
+            )
+            # The 200 response is an SSE stream; status/headers arrive first,
+            # so closing without reading the body proves the route is live.
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception as e:  # noqa: BLE001 - any bind-phase error means retry
+            last_err = e
+            time.sleep(0.5)
+    print(f"[test] last streamable poll error: {last_err!r}")
+    return False
+
+
+def test_server_boots_dual(port):
+    """--transport dual must bind both /sse and /mcp in one process."""
+    proc = _start_server("dual", port)
+    try:
+        assert _wait_for_sse(port, timeout=25.0), (
+            "Server did not bind SSE endpoint within timeout"
+        )
+        assert _wait_for_streamable(port, timeout=25.0), (
+            "Server did not bind Streamable HTTP endpoint within timeout"
+        )
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def test_dual_transport_serves_full_tool_surface(port):
+    """Real MCP clients complete initialize + list_tools over BOTH transports.
+
+    This is the end-to-end gate for dual mode: it proves the merged Starlette
+    app serves the complete tool surface (not just open sockets) to a
+    Streamable-HTTP-only client and to a legacy SSE client simultaneously.
+    """
+    import asyncio
+
+    from mcp import ClientSession
+    from mcp.client.sse import sse_client
+    from mcp.client.streamable_http import streamable_http_client
+
+    proc = _start_server("dual", port)
+    try:
+        assert _wait_for_sse(port, timeout=25.0), (
+            "Server did not bind SSE endpoint within timeout"
+        )
+        assert _wait_for_streamable(port, timeout=25.0), (
+            "Server did not bind Streamable HTTP endpoint within timeout"
+        )
+
+        async def tool_names_via(url: str, transport: str) -> set:
+            if transport == "streamable":
+                async with streamable_http_client(url) as (r, w, _):
+                    async with ClientSession(r, w) as session:
+                        await session.initialize()
+                        tools = await session.list_tools()
+            else:
+                async with sse_client(url) as (r, w):
+                    async with ClientSession(r, w) as session:
+                        await session.initialize()
+                        tools = await session.list_tools()
+            return {t.name for t in tools.tools}
+
+        async def check_both():
+            streamable = await asyncio.wait_for(
+                tool_names_via(f"http://127.0.0.1:{port}/mcp", "streamable"),
+                timeout=30,
+            )
+            sse = await asyncio.wait_for(
+                tool_names_via(f"http://127.0.0.1:{port}/sse", "sse"),
+                timeout=30,
+            )
+            return streamable, sse
+
+        streamable, sse = asyncio.run(check_both())
+        for label, got in (("streamable", streamable), ("sse", sse)):
+            assert len(got) == EXPECTED_TOOL_COUNT, (
+                f"{label}: expected {EXPECTED_TOOL_COUNT} tools, got {len(got)}: "
+                f"{sorted(got)}"
+            )
+            assert EXPECTED_TOOLS.issubset(got), (
+                f"{label}: missing expected tools {EXPECTED_TOOLS - got}"
+            )
     finally:
         proc.terminate()
         try:

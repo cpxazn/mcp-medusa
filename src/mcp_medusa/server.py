@@ -1686,14 +1686,52 @@ def _transport_security_kwargs() -> dict[str, Any]:
     return kwargs
 
 
+def _run_dual(host: str, port: int) -> None:
+    """Serve SSE (/sse + /messages/) and Streamable HTTP (/mcp) from one process.
+
+    Some MCP clients only speak Streamable HTTP; others still depend on the
+    legacy SSE transport. FastMCP builds one Starlette app per transport, so
+    this composes both apps' routes into a single app and nests their
+    lifespans — Streamable HTTP first, because its lifespan starts the
+    session-manager task group that the /mcp route depends on.
+    """
+    from contextlib import asynccontextmanager
+
+    import uvicorn
+    from starlette.applications import Starlette
+
+    security = _transport_security_kwargs()
+    sse_app = mcp.http_app(transport="sse", **security)
+    http_app = mcp.http_app(transport="http", **security)
+
+    @asynccontextmanager
+    async def lifespan(app: Starlette):
+        async with http_app.router.lifespan_context(http_app):
+            async with sse_app.router.lifespan_context(sse_app):
+                yield
+
+    app = Starlette(routes=[*sse_app.routes, *http_app.routes], lifespan=lifespan)
+    logger.info(
+        "Dual transport on %s:%s — SSE at /sse, Streamable HTTP at /mcp", host, port
+    )
+    uvicorn.run(app, host=host, port=port, log_level="info")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="MCP server for Medusa")
     parser.add_argument(
-        "--transport", choices=("stdio", "sse"), default=os.getenv("MCP_TRANSPORT", "stdio")
+        "--transport",
+        choices=("stdio", "sse", "http", "streamable-http", "dual"),
+        default=os.getenv("MCP_TRANSPORT", "stdio"),
+        help="'dual' serves both SSE (/sse, /messages/) and Streamable HTTP (/mcp)",
     )
     parser.add_argument("--host", default=DEFAULT_MCP_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_MCP_PORT)
     args = parser.parse_args()
+
+    if args.transport == "dual":
+        _run_dual(args.host, args.port)
+        return
 
     # fastmcp 3.x takes host/port as run() kwargs, but ONLY for the
     # http/sse/streamable-http transports. stdio's run_stdio_async rejects
