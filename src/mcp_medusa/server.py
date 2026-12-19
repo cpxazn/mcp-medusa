@@ -16,6 +16,7 @@ from urllib.parse import urljoin
 
 import httpx
 from fastmcp import FastMCP
+from pydantic import StrictBool
 
 Season = Literal["WINTER", "SPRING", "SUMMER", "FALL"]
 AnimeSource = Literal["myanimelist", "livechart"]
@@ -245,9 +246,15 @@ def _parse_status_name(status: str) -> int:
 
 def _parse_quality_names(names: list[str] | None, *, label: str) -> list[int] | None:
     """Convert human-readable quality names (e.g. '1080p BluRay') to Medusa
-    numeric quality values.  Returns None when input is None/empty."""
-    if not names:
+    numeric quality values.
+
+    Returns None only when input is None (omit the field).  An empty list is
+    preserved as [] so callers can keep an explicit clear distinct from an
+    omission (MCP-02)."""
+    if names is None:
         return None
+    if isinstance(names, str) or not isinstance(names, (list, tuple)):
+        raise MedusaError(f"{label} qualities must be a list of quality names")
     quality_map = {
         "N/A": 0,
         "Unknown": 1,
@@ -269,6 +276,10 @@ def _parse_quality_names(names: list[str] | None, *, label: str) -> list[int] | 
     }
     result: list[int] = []
     for name in names:
+        if not isinstance(name, str):
+            raise MedusaError(
+                f"{label} quality names must be strings, got {type(name).__name__}"
+            )
         value = quality_map.get(name)
         if value is None:
             raise MedusaError(
@@ -288,6 +299,12 @@ async def _request(method: str, path: str, **kwargs: Any) -> Any:
     except ValueError:
         payload = response.text
 
+    if path == "internal/searchIndexersForShowName":
+        if response.status_code != 200:
+            raise MedusaError(f"Medusa search HTTP error {response.status_code}")
+        # Unwrapping data would discard errors reported by the outer envelope.
+        if isinstance(payload, dict) and ("error" in payload or "errors" in payload):
+            raise MedusaError("malformed search response with error metadata")
     if response.status_code >= 400:
         message = payload
         if isinstance(payload, dict):
@@ -796,77 +813,274 @@ async def scheduler_status() -> dict[str, Any]:
     }
 
 
+def _validate_priority_target(directory: str, resource: str) -> None:
+    # Validate raw components, never normalize traversal or consult the MCP host's filesystem.
+    root = "/data/medusa/"
+    if not directory.startswith(root):
+        raise MedusaError("Priority requires a dedicated directory under /data/medusa/")
+    folders = directory[len(root):].split("/")
+    for part in [*folders, resource]:
+        if (not part or not part.isprintable() or part != part.strip()
+                or part.startswith((".", "_FAILED_", "_UNDERSIZED_", "_UNPACK_", "_unpack"))
+                or part in ("@eaDir", "#recycle") or any(c in part for c in '/\\:*?<>|"')):
+            raise MedusaError("Unsafe priority directory or resource name")
+    if (any(re.fullmatch(r"sample\d*", part, re.I) for part in folders)
+            or re.search(r"(^|[\W_])sample\d*[\W_]|extras?\.[^.]+$", resource, re.I)
+            or re.fullmatch(r"RARBG(\.(com|to))?\.(avi|mp4)", resource, re.I)
+            or "." not in resource or resource.rpartition(".")[2].lower() not in {
+                "3gp", "asf", "avi", "divx", "dvr-ms", "f4v", "flv", "m2ts", "m4v", "mkv",
+                "mov", "mp4", "mpeg", "mpg", "ogm", "ogv", "rmvb", "tp", "ts", "vob", "webm",
+                "wmv", "wtv",
+            }):
+        raise MedusaError("Priority requires one video basename, not a sample or extra")
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON keys")
+    return result
+
+
+async def _priority_postprocess(body: dict[str, Any]) -> dict[str, Any]:
+    # _request unwraps envelopes and loses HTTP status. Both matter for this opt-in.
+    url = _api_url("postprocess/priority-v1")
+    _, api_key = _settings()
+    async with httpx.AsyncClient(
+        timeout=DEFAULT_TIMEOUT, headers=_headers(api_key), follow_redirects=False,
+    ) as client:
+        try:
+            probe = await client.get(url)
+            capability = probe.json(object_pairs_hook=_unique_object)
+            key = "singleResourcePriorityVersion"
+            if (probe.status_code != 200 or capability != {key: 1}
+                    or type(capability[key]) is not int):
+                raise ValueError("Unsupported priority version")
+        except (httpx.HTTPError, ValueError) as exc:
+            raise MedusaError("Single-resource priority v1 not verified; nothing submitted") from exc
+
+        unknown = "Priority submission unconfirmed. Do not retry; check the Medusa queue."
+        try:
+            response = await client.post(url, json=body)
+            if response.status_code == 409:
+                raise MedusaError("Priority job conflict (409). Do not retry; check the Medusa queue.")
+            payload = response.json(object_pairs_hook=_unique_object)
+        except (httpx.HTTPError, ValueError) as exc:
+            raise MedusaError(unknown) from exc
+
+    # The v1 producer emits only these fields. Never infer acceptance from a
+    # contradictory envelope, even when the nested queue item looks valid.
+    if not isinstance(payload, dict) or payload.keys() - {"status", "message", "queueItem"}:
+        raise MedusaError(unknown)
+    status = payload.get("status")
+    if response.status_code == 201 and status == "success":
+        outcome = "queued"
+    elif response.status_code == 202 and status in ("already_queued", "already_running"):
+        outcome = status
+    else:
+        raise MedusaError(unknown)
+
+    item = payload.get("queueItem")
+    if not isinstance(item, dict) or not isinstance(item.get("identifier"), str):
+        raise MedusaError(unknown)
+    config = item.get("config")
+    if (not item["identifier"].strip() or not isinstance(config, dict)
+            or config.get("path") != body["proc_dir"] or config.get("resource_name") != body["resource"]
+            or config.get("proc_type") != "manual" or config.get("process_method") != "copy"
+            or config.get("is_priority") is not True or config.get("force") is not body["force"]
+            or config.get("delete_on") is not False or config.get("failed") is not False):
+        raise MedusaError(unknown)
+    return {"outcome": outcome, "completed": False, "queueItem": item}
+
+
 @mcp.tool()
 async def postprocess(
     directory: str = "/data/medusa",
     process_type: Literal["auto", "manual", "failed"] = "auto",
-    force_replace: bool = False,
+    force_replace: StrictBool = False,
     process_method: str = "copy",
+    is_priority: StrictBool = False,
+    resource: str | None = None,
 ) -> dict[str, Any]:
-    """Trigger Medusa manual post-processing on a directory.
-
-    Scans `directory` (a download/staging folder) and moves matched
-    episodes into their show folders. Reuses Medusa credentials from
-    MEDUSA_URL / MEDUSA_API_KEY. Use this to clear files stranded in
-    staging after a failed auto-post-process (e.g. a mis-named release
-    that the download handler bailed on).
-
-    IMPORTANT: `directory` is interpreted by MEDUSA CORE, so it must be
-    the path as seen inside the Medusa container (e.g. /data/medusa),
-    NOT the path visible from the Hermes container.
+    """Queue post-processing. Acceptance does not confirm import or replacement.
 
     Args:
-        directory: Medusa-container path to scan (default /data/medusa).
-        process_type: 'auto' (guess), 'manual' (use names), 'failed'.
-        force_replace: Overwrite existing episode files.
-        process_method: 'copy' or 'move'.
-
-    Returns Medusa's post-process result (summary of processed files).
+        directory: Staging path inside Medusa, not the MCP host.
+        process_type: auto, manual or failed. Priority always uses manual, never failed.
+        force_replace: Skip processing history only; does not bypass the library freeze.
+        process_method: copy or move; only copy for priority.
+        is_priority: Explicitly authorize replacement for one staged video. Requires
+            a dedicated subdirectory under /data/medusa containing only that file.
+        resource: Exact video basename, required only for priority. Never retry an
+            uncertain submission; inspect the queue and installed episode first.
     """
-    body = {
+    if type(is_priority) is not bool or type(force_replace) is not bool:
+        raise MedusaError("is_priority and force_replace must be JSON booleans")
+    body: dict[str, Any] = {
         "proc_dir": directory,
         "proc_type": process_type,
         "force": force_replace,
         "process_method": process_method,
     }
-    # Medusa's POST /api/v2/postprocess expects a JSON body
-    # (json_decode(self.request.body)); field names verified against
-    # medusa/server/api/v2/postprocess.py: 'proc_dir', 'proc_type',
-    # 'force' (bool), 'failed' (bool), 'process_method'.
+    if is_priority:
+        if not resource or process_type not in ("auto", "manual") or process_method != "copy":
+            raise MedusaError("Priority requires one named resource and manual copy")
+        _validate_priority_target(directory, resource)
+        body.update(proc_type="manual", resource=resource, is_priority=True)
+        return await _priority_postprocess(body)
+    if resource is not None:
+        raise MedusaError("Resource targeting requires priority; refusing a directory scan")
     return await _request("POST", "postprocess", json=body)
+
+
+def _known_indexer_name(name: Any) -> str:
+    # Failure metadata can contain arbitrary upstream exception text.
+    return name if isinstance(name, str) and name.lower() in {
+        "tvdb", "tvdbv2", "tvmaze", "tmdb", "imdb"
+    } else "unknown"
+
+
+def _tvdb_search_failures(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract per-indexer failures from a search payload, sanitizing errors."""
+    raw = payload.get("failedIndexers")
+    if not isinstance(raw, list):
+        raise MedusaError("invalid failedIndexers in Medusa search response")
+    failures: list[dict[str, Any]] = []
+    for entry in raw:
+        if (not isinstance(entry, dict) or type(entry.get("indexerId")) is not int
+                or entry["indexerId"] <= 0 or not isinstance(entry.get("indexerName"), str)):
+            raise MedusaError("invalid failedIndexers entry in Medusa search response")
+        failures.append(
+            {
+                "indexerId": entry.get("indexerId"),
+                "indexerName": _known_indexer_name(entry["indexerName"]),
+                "error": ("Indexer initialization failed" if entry.get("error") == "Indexer initialization failed"
+                          else "Indexer search failed"),
+            }
+        )
+    return failures
+
+
+def _legacy_existing_show(value: Any) -> dict[str, Any] | None:
+    """Map the legacy slot-8 association ([indexerName, seriesId] or false)."""
+    if value is False or value is None:
+        return None
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        return {"indexerName": value[0], "seriesId": value[1]}
+    raise MedusaError("malformed legacy TVDB association")
+
+
+def _parse_tvdb_search_payload(payload: Any) -> dict[str, Any]:
+    """Reject ambiguous empty searches and preserve structured failure categories."""
+    if not isinstance(payload, dict):
+        raise MedusaError(f"unexpected search payload shape: {type(payload).__name__}")
+    if "error" in payload or "errors" in payload:
+        raise MedusaError("malformed search response with error metadata")
+    raw_results = payload.get("results")
+    if not isinstance(raw_results, list):
+        raise MedusaError("missing results list in Medusa search response")
+
+    results: list[dict[str, Any]] = []
+    version = payload.get("responseVersion", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise MedusaError("Unsupported search response version")
+    if version == 2:
+        for entry in raw_results:
+            if not isinstance(entry, dict) or "id" not in entry or "seriesName" not in entry:
+                raise MedusaError("malformed result entry in v2 Medusa search response")
+            results.append(
+                {
+                    "indexer": entry.get("indexer"),
+                    "indexerId": entry.get("indexerId"),
+                    "url": entry.get("url"),
+                    "tvdbId": entry.get("id"),
+                    "title": entry.get("seriesName"),
+                    "firstAired": entry.get("firstAired"),
+                    "network": entry.get("network"),
+                    "overview": entry.get("overview"),
+                    "sanitizedTitle": entry.get("sanitizedTitle"),
+                    "existingShow": entry.get("existingShow"),
+                }
+            )
+        failures = _tvdb_search_failures(payload)
+    else:
+        for entry in raw_results:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 9:
+                raise MedusaError(
+                    "unexpected legacy search result shape: expected 9 positional fields"
+                )
+            url_prefix = entry[2] if isinstance(entry[2], str) else ""
+            results.append(
+                {
+                    "indexer": entry[0],
+                    "indexerId": entry[1],
+                    "url": url_prefix + str(entry[3]) if url_prefix else None,
+                    "tvdbId": entry[3],
+                    "title": entry[4],
+                    "firstAired": entry[5],
+                    "network": entry[6],
+                    # Legacy slot 7 is the sanitized title, NOT an overview.
+                    "overview": None,
+                    "sanitizedTitle": entry[7],
+                    "existingShow": _legacy_existing_show(entry[8]),
+                }
+            )
+        failures = _tvdb_search_failures(payload) if "failedIndexers" in payload else []
+        if not results and not failures:
+            raise MedusaError("Legacy Medusa cannot confirm an empty search; upgrade Medusa")
+
+    if version == 2 or "partialFailure" in payload:
+        if payload.get("partialFailure") is not bool(failures):
+            raise MedusaError("inconsistent search failure metadata")
+    for row in results:
+        if (type(row["tvdbId"]) is not int or row["tvdbId"] <= 0
+                or type(row["indexerId"]) is not int or row["indexerId"] != 1
+                or not isinstance(row["title"], str) or not row["title"].strip()):
+            raise MedusaError("malformed TVDB match identity")
+        for field in ("url", "firstAired", "network", "overview", "sanitizedTitle"):
+            if row[field] is not None and not isinstance(row[field], str):
+                raise MedusaError("malformed TVDB match metadata")
+        row["indexer"] = _known_indexer_name(row["indexer"])
+        existing = row["existingShow"]
+        if existing is not None:
+            if (not isinstance(existing, dict) or type(existing.get("seriesId")) is not int
+                    or existing["seriesId"] <= 0 or not isinstance(existing.get("indexerName"), str)):
+                raise MedusaError("malformed TVDB association")
+            row["existingShow"] = {"indexerName": _known_indexer_name(existing["indexerName"]),
+                                   "seriesId": existing["seriesId"]}
+    status = "ok" if not failures else ("partial" if results else "failed")
+    return {"status": status, "results": results, "failedIndexers": failures}
 
 
 @mcp.tool()
 async def search_tvdb(
     query: str,
     language: str = "en",
-) -> list[dict[str, Any]]:
-    """Search TVDB for a show by name and return matching TVDB IDs.
+    detailed: bool = False,
+) -> list[dict[str, Any]] | dict[str, Any]:
+    """Search TVDB by name for IDs usable with add_series.
 
-    Use this when an anime add fails due to AniDB-to-TVDB mapping issues.
-    Find the correct TVDB ID here, then add the show with add_series."""
-    payload = await _request(
-        "GET",
-        "internal/searchIndexersForShowName",
-        params={"query": query, "indexerId": "1", "language": language},
-    )
-    results: list[dict[str, Any]] = []
-    raw_results = payload.get("results", []) if isinstance(payload, dict) else []
-    for entry in raw_results:
-        if isinstance(entry, list) and len(entry) >= 5:
-            results.append(
-                {
-                    "indexer": entry[0],
-                    "indexerId": entry[1],
-                    "url": entry[2] + str(entry[3]) if isinstance(entry[2], str) else "",
-                    "tvdbId": entry[3],
-                    "title": entry[4],
-                    "firstAired": entry[5] if len(entry) > 5 else None,
-                    "network": entry[6] if len(entry) > 6 else None,
-                    "overview": entry[7] if len(entry) > 7 else None,
-                }
-            )
-    return results
+    Default: list of matches; incomplete searches raise instead of silently
+    returning a partial or empty list. Set detailed=true for status (ok,
+    partial, failed), results and failedIndexers. Ambiguous legacy empty
+    responses and malformed responses raise in either mode.
+    """
+    try:
+        payload = await _request(
+            "GET",
+            "internal/searchIndexersForShowName",
+            params={"query": query, "indexerId": "1", "language": language, "responseVersion": "2"},
+        )
+    except httpx.HTTPError:
+        raise MedusaError("TVDB search transport failed") from None
+    outcome = _parse_tvdb_search_payload(payload)
+    if detailed:
+        return outcome
+    if outcome["status"] == "failed":
+        raise MedusaError("TVDB search failed on all indexers; use detailed=true for details")
+    if outcome["status"] == "partial":
+        raise MedusaError("TVDB search returned partial results; use detailed=true for details")
+    return outcome["results"]
 
 
 @mcp.tool()
@@ -908,7 +1122,7 @@ async def add_series(
         options["showDir"] = show_dir
     allowed = _parse_quality_names(allowed_qualities, label="allowed")
     preferred = _parse_quality_names(preferred_qualities, label="preferred")
-    if allowed is not None or preferred is not None:
+    if allowed or preferred:
         options["quality"] = {
             "allowed": allowed or [],
             "preferred": preferred or [],
@@ -965,6 +1179,20 @@ async def force_search(
     return await _request("PUT", "search/manual", json=body)
 
 
+async def _series_qualities(path: str) -> dict[str, Any]:
+    series = await _request("GET", path)
+    config = series.get("config") if isinstance(series, dict) else None
+    qualities = config.get("qualities") if isinstance(config, dict) else None
+    return qualities if isinstance(qualities, dict) else {}
+
+
+def _usable_allowed(values: Any) -> bool:
+    # Medusa encodes allowed qualities as individual bits in the low 16 bits.
+    return isinstance(values, list) and bool(values) and all(
+        type(q) is int and 0 < q <= 32768 and not (q & (q - 1)) for q in values
+    )
+
+
 @mcp.tool()
 async def update_series_quality(
     series_slug: str,
@@ -975,8 +1203,11 @@ async def update_series_quality(
 
     Sends PATCH /api/v2/series/{slug} with config.qualities.* fields.
     Only the provided fields are changed; omitted fields are left as-is.
+    Pass an empty list to explicitly clear preferred_qualities; passing no
+    arguments at all is never a clear.  An empty allowed_qualities list is
+    rejected because it would leave the series unable to download anything.
 
-    quality values: "N/A", "Unknown", "SDTV", "SD DVD",
+    quality values: "Unknown", "SDTV", "SD DVD",
     "720p HDTV", "RawHD", "1080p HDTV", "720p WEB-DL", "1080p WEB-DL",
     "720p BluRay", "1080p BluRay", "4K UHD TV", "8K UHD TV",
     "4K UHD WEB-DL", "8K UHD WEB-DL", "4K UHD BluRay", "8K UHD BluRay".
@@ -985,6 +1216,7 @@ async def update_series_quality(
         series_slug: Series slug (e.g. "tvdb370761").
         allowed_qualities: Quality names for the allowed list.
         preferred_qualities: Quality names for the preferred list.
+            Pass [] to clear the preferred list.
     """
     if allowed_qualities is None and preferred_qualities is None:
         raise MedusaError(
@@ -993,11 +1225,35 @@ async def update_series_quality(
     config: dict[str, Any] = {}
     allowed = _parse_quality_names(allowed_qualities, label="allowed")
     preferred = _parse_quality_names(preferred_qualities, label="preferred")
+    if allowed is not None and not allowed:
+        raise MedusaError(
+            "allowed_qualities cannot be cleared with an empty list; "
+            "a series must keep at least one allowed quality to download. "
+            "To clear only the preferred list, pass preferred_qualities=[]."
+        )
+    if (allowed and 0 in allowed) or (preferred and 0 in preferred):
+        raise MedusaError("N/A is not a selectable quality; use [] to clear preferred qualities")
+    path = f"series/{series_slug}"
+    expected_allowed = allowed
+    if preferred == [] and allowed is None:
+        expected_allowed = (await _series_qualities(path)).get("allowed")
+        if not _usable_allowed(expected_allowed):
+            raise MedusaError("Cannot clear preferred without a usable allowed quality list")
     if allowed is not None:
         config["config.qualities.allowed"] = allowed
     if preferred is not None:
         config["config.qualities.preferred"] = preferred
-    return await _request("PATCH", f"series/{series_slug}", json=config)
+    result = await _request("PATCH", path, json=config)
+    if preferred == []:
+        try:
+            current = await _series_qualities(path)
+        except (httpx.HTTPError, MedusaError) as exc:
+            raise MedusaError("Quality clear not confirmed; check the series before retrying") from exc
+        actual = current.get("allowed")
+        if (current.get("preferred") != [] or not _usable_allowed(actual)
+                or set(actual or []) != set(expected_allowed or [])):
+            raise MedusaError("Quality clear not confirmed; check the series before retrying")
+    return result
 
 
 @mcp.tool()

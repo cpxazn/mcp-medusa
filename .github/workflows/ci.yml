@@ -25,12 +25,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install package + test deps into the setup-uv venv
-        run: |
-          uv pip install -e ".[test]"
+      - name: Verify lockfile matches manifest
+        run: uv lock --check
+
+      - name: Install package + test deps from frozen lockfile
+        run: uv sync --frozen --extra test
 
       - name: Run boot/integration tests
-        run: uv run pytest tests/ -v
+        run: uv run --frozen --no-sync pytest tests/ -v
 
   enable-auto-merge:
     # Only auto-merge once the boot test is green.

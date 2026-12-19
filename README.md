@@ -182,6 +182,8 @@ Searches TVDB by show name for a TVDB ID. Use as fallback when an anime add fail
 { "query": "Dorohedoro", "language": "en" }
 ```
 
+By default the tool returns a list of matches. An empty list means a confirmed successful search. Partial or failed searches raise an error rather than returning an incomplete list. Add `"detailed": true` to get `{status, results, failedIndexers}` instead: `status` is `ok`, `partial`, or `failed`. Both modes reject ambiguous empty responses from legacy servers. Legacy matches have no overview; `sanitizedTitle` and `existingShow` are separate fields.
+
 ### `add_series`
 
 Adds a series directly by TVDB ID via `POST /api/v2/series`. Bypasses anime resolution entirely. Use after `search_tvdb` when `add_anime` fails.
@@ -270,22 +272,26 @@ Arguments:
 
 ### `postprocess`
 
-Trigger Medusa manual post-processing on a directory. Scans a download/staging folder and moves matched episodes into their show folders. Reuses the `MEDUSA_URL` / `MEDUSA_API_KEY` credentials. Use this to clear files stranded in staging after a failed auto-post-process (e.g. a mis-named release the download handler bailed on). Calls `POST /api/v2/postprocess`.
+Queue a staging directory scan with `POST /api/v2/postprocess`. Use the path inside Medusa, not the MCP host. A successful submission is **not** a completed import.
 
-**IMPORTANT:** the `directory` argument is interpreted by **Medusa core**, so it must be the path as seen inside the Medusa container (e.g. `/data/medusa`), NOT the path visible from a separate Hermes container.
+| Argument | Default | Notes |
+| --- | --- | --- |
+| `directory` | `/data/medusa` | Priority requires a dedicated subdirectory below this root. |
+| `process_type` | `auto` | `auto`, `manual`, or `failed`. Priority uses manual processing and rejects `failed`. |
+| `force_replace` | `false` | Skip processing history only. This does not bypass the library freeze. |
+| `process_method` | `copy` | `copy` or `move`; priority permits only `copy`. |
+| `is_priority` | `false` | Authorize replacement for this job only. Both flags require JSON booleans. |
+| `resource` | omitted | Exact video basename, required for priority and rejected for directory scans. |
 
-Arguments:
-
-| Argument | Required | Default | Notes |
-| --- | --- | --- | --- |
-| `directory` | no | `/data/medusa` | Medusa-container path to scan. Must match Medusa core's view, not the Hermes mount. |
-| `process_type` | no | `auto` | `auto`, `manual`, or `failed`. |
-| `force_replace` | no | `false` | Overwrite existing episode files. |
-| `process_method` | no | `copy` | `copy` or `move`. |
+Only after explicit replacement approval, stage one regular video with no links, sidecars or other entries. Keep the directory unchanged until processing finishes. Confirm which episodes the video covers; one file can replace multiple episodes.
 
 ```json
-{ "proc_dir": "/data/medusa", "proc_type": "auto" }
+{"directory":"/data/medusa/job-123","resource":"Show.S01E01.mkv","is_priority":true,"process_type":"manual","process_method":"copy"}
 ```
+
+Priority requires HTTP 200 and integer `singleResourcePriorityVersion: 1` from `GET /api/v2/postprocess/priority-v1`. The tool submits once to that same versioned endpoint, never to the scan endpoint. Medusa validates the actual staging contents. Priority does not change the freeze setting for later automatic imports.
+
+HTTP 201 means `queued`; 202 means `already_queued` or `already_running`. All return `completed: false`. Check `GET /api/v2/postprocess/{queueItem.identifier}` and verify the installed episode before reporting replacement. On conflict (409), timeout or unclear submission, **do not retry**: inspect the queue and library first.
 
 ### `bulk_add_anime`
 
