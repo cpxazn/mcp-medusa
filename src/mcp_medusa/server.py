@@ -299,6 +299,11 @@ async def _request(method: str, path: str, **kwargs: Any) -> Any:
     except ValueError:
         payload = response.text
 
+    if path == "config/system/schedulers":
+        if response.status_code != 200:
+            raise MedusaError(f"Medusa scheduler HTTP error {response.status_code}")
+        # The scoped endpoint returns a bare list. Never unwrap an error envelope.
+        return payload
     if path == "internal/searchIndexersForShowName":
         if response.status_code != 200:
             raise MedusaError(f"Medusa search HTTP error {response.status_code}")
@@ -312,6 +317,18 @@ async def _request(method: str, path: str, **kwargs: Any) -> Any:
         raise MedusaError(f"Medusa API error {response.status_code}: {message}")
 
     return _unwrap_response(payload)
+
+
+def _is_valid_queue_counts(length: Any) -> bool:
+    return (
+        isinstance(length, dict)
+        and bool(length)
+        and all(
+            isinstance(bucket, str) and bool(bucket) and bucket == bucket.strip()
+            and type(count) is int and count >= 0
+            for bucket, count in length.items()
+        )
+    )
 
 
 def _scheduler_issue_summary(schedulers: dict[str, Any]) -> str | None:
@@ -789,18 +806,45 @@ async def scheduler_status() -> dict[str, Any]:
 
     Shows whether each scheduler thread is alive, enabled, and currently active.
     Useful for diagnosing stuck queues."""
-    config = await _request("GET", "config")
-    if not isinstance(config, dict):
-        raise MedusaError(f"unexpected config shape: {type(config).__name__}")
-
-    system = config.get("system", {})
-    schedulers = system.get("schedulers", [])
+    schedulers = await _request("GET", "config/system/schedulers")
+    if not isinstance(schedulers, list) or not schedulers:
+        raise MedusaError("Expected a non-empty scheduler list")
 
     queue_info: dict[str, Any] = {}
     for s in schedulers:
-        key = s.get("key", "unknown")
+        if not isinstance(s, dict) or "error" in s or "errors" in s:
+            raise MedusaError("Invalid scheduler entry")
+        key = s.get("key")
+        name = s.get("name")
+        if not isinstance(key, str) or not key.strip() or key != key.strip() or key in queue_info:
+            raise MedusaError("Invalid or duplicate scheduler key")
+        if not isinstance(name, str) or not name.strip():
+            raise MedusaError("Invalid scheduler name")
+
+        # Uninitialized threads carry only key and name; retain their DEAD warning.
+        if s.keys() != {"key", "name"}:
+            enabled = s.get("isEnabled")
+            active = s.get("isActive")
+            length = s.get("queueLength")
+            if not isinstance(s.get("isAlive"), bool):
+                raise MedusaError("Invalid scheduler thread status")
+            if not isinstance(enabled, bool) and not (key == "backlog" and enabled == "Paused"):
+                raise MedusaError("Invalid scheduler enabled status")
+            if "isActive" not in s or (active is not None and not isinstance(active, bool)):
+                raise MedusaError("Invalid scheduler activity")
+            if key == "showQueue":
+                if type(length) is not int or length < 0:
+                    raise MedusaError("Invalid scheduler queue length")
+            elif key in {"searchQueue", "forcedSearchQueue", "snatchQueue", "postProcessQueue"}:
+                if not _is_valid_queue_counts(length):
+                    raise MedusaError("Invalid scheduler queue length")
+            elif key.endswith("Queue"):
+                if not ((type(length) is int and length >= 0) or _is_valid_queue_counts(length)):
+                    raise MedusaError("Invalid scheduler queue length")
+            elif length is not None:
+                raise MedusaError("Invalid scheduler queue length")
         queue_info[key] = {
-            "name": s.get("name", key),
+            "name": name,
             "isAlive": s.get("isAlive"),
             "isEnabled": s.get("isEnabled"),
             "isActive": s.get("isActive"),
